@@ -2043,6 +2043,81 @@ unsafe fn hsum128_ps(v: std::arch::x86_64::__m128) -> f32 {
     _mm_cvtss_f32(s2)
 }
 
+/// Decode one 32-weight IQ sub-block into (|w|, sign mask, scale). Sign bit j set means w[j] < 0.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma")]
+#[inline]
+unsafe fn load_iq_sub_block(ty: GgmlType, blk: *const u8, d: f32, sb: usize) -> (std::arch::x86_64::__m256i, u32, f32) {
+    use std::arch::x86_64::*;
+    match ty {
+        GgmlType::IQ4_XS => {
+            let sh = (blk.add(2) as *const u16).read_unaligned() as u32;
+            let sl = *blk.add(4 + sb / 2) as u32;
+            let ls = ((sl >> (4 * (sb & 1))) & 0x0F) | (((sh >> (2 * sb)) & 3) << 4);
+            let q = _mm_loadu_si128(blk.add(8 + sb * 16) as *const __m128i);
+            let nib = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16::<4>(q), q), _mm256_set1_epi8(0x0F));
+            let lut = _mm256_broadcastsi128_si256(_mm_loadu_si128(KVALUES_IQ4NL.as_ptr() as *const __m128i));
+            let w = _mm256_shuffle_epi8(lut, nib);
+            (_mm256_abs_epi8(w), _mm256_movepi8_mask(w), d * (ls as i32 - 32) as f32)
+        }
+        GgmlType::IQ3_XXS => {
+            let aux = (blk.add(66 + sb * 4) as *const u32).read_unaligned();
+            let qs = blk.add(2 + sb * 8);
+            let mut g = [0u32; 8];
+            let mut signs = 0u32;
+            for l in 0..4 {
+                g[2 * l] = IQ3XXS_GRID[*qs.add(2 * l) as usize];
+                g[2 * l + 1] = IQ3XXS_GRID[*qs.add(2 * l + 1) as usize];
+                signs |= (KSIGNS_IQ2XS[((aux >> (7 * l)) & 127) as usize] as u32) << (8 * l);
+            }
+            (_mm256_loadu_si256(g.as_ptr() as *const __m256i), signs, d * (0.5 + (aux >> 28) as f32) * 0.5)
+        }
+        GgmlType::IQ3_S => {
+            let qs = blk.add(2 + sb * 8);
+            let qh = *blk.add(66 + sb) as usize;
+            let signs = (blk.add(74 + sb * 4) as *const u32).read_unaligned();
+            let sc = (*blk.add(106 + sb / 2) >> (4 * (sb & 1))) & 0x0F;
+            let mut g = [0u32; 8];
+            for (i, gi) in g.iter_mut().enumerate() {
+                *gi = IQ3S_GRID[*qs.add(i) as usize | (((qh >> i) & 1) << 8)];
+            }
+            (_mm256_loadu_si256(g.as_ptr() as *const __m256i), signs, d * (1 + 2 * sc as i32) as f32)
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// AVX-512 VNNI dot products for IQ4_XS / IQ3_XXS / IQ3_S: |w| (u8) x sign(w) * x (i8).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma")]
+unsafe fn vec_dot_iq_multi_vnni(ty: GgmlType, w_row: &[u8], xs_q8: &[&[CpuQ8Block]], outs: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let ts = ty.type_size();
+    let zero = _mm256_setzero_si256();
+    for (chunk, out) in xs_q8.chunks(8).zip(outs.chunks_mut(8)) {
+        let nb_k = chunk[0].len() / 8;
+        debug_assert!(w_row.len() >= nb_k * ts && chunk.iter().all(|x| x.len() >= nb_k * 8));
+        let mut accs = [_mm256_setzero_ps(); 8];
+        for b in 0..nb_k {
+            let blk = w_row.as_ptr().add(b * ts);
+            let d = f16_to_f32((blk as *const u16).read_unaligned());
+            for sb in 0..8 {
+                let (w_abs, neg, scale) = load_iq_sub_block(ty, blk, d, sb);
+                for (acc, x) in accs.iter_mut().zip(chunk) {
+                    let xb = x.get_unchecked(b * 8 + sb);
+                    let xv = _mm256_load_si256(xb.qs.as_ptr() as *const __m256i);
+                    let sx = _mm256_mask_sub_epi8(xv, neg, zero, xv);
+                    let dot = _mm256_cvtepi32_ps(_mm256_dpbusd_epi32(zero, w_abs, sx));
+                    *acc = _mm256_fmadd_ps(_mm256_set1_ps(scale * xb.d), dot, *acc);
+                }
+            }
+        }
+        for (o, acc) in out.iter_mut().zip(&accs) {
+            *o = hsum128_ps(_mm_add_ps(_mm256_castps256_ps128(*acc), _mm256_extractf128_ps::<1>(*acc)));
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni,f16c,fma")]
 unsafe fn vec_dot_q4_k_multi_vnni_const<const B: usize>(w_row: &[u8], xs_q8: &[&[CpuQ8Block]], outs: &mut [f32]) {
@@ -2792,6 +2867,7 @@ pub fn vec_dot_quant_multi_dispatched(
                 GgmlType::Q6K => { vec_dot_q6_k_multi_vnni(w_row, xs_q8, outs); return; }
                 GgmlType::Q8_0 => { vec_dot_q8_0_multi_vnni(w_row, xs_q8, outs); return; }
                 GgmlType::MXFP4 => { vec_dot_mxfp4_multi_vnni(w_row, xs_q8, outs); return; }
+                GgmlType::IQ4_XS | GgmlType::IQ3_XXS | GgmlType::IQ3_S => { vec_dot_iq_multi_vnni(ty, w_row, xs_q8, outs); return; }
                 _ => {}
             }
         }

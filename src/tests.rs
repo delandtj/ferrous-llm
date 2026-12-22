@@ -1879,7 +1879,7 @@ fn test_strict_exact_q8_1_cpu_vs_gpu_parity() {
         let mut err_moe_dn: Option<f32> = None;
         let mut err_ind_gu: Option<f32> = None;
         let mut err_ind_dn: Option<f32> = None;
-        if matches!(ty, GgmlType::Q2K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0) {
+        if matches!(ty, GgmlType::Q2K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::IQ4_XS | GgmlType::IQ3_XXS | GgmlType::IQ3_S) {
             let mut gu = MoeGateUpArgs16 { gate: [0; 16], up: [0; 16], tok_bi: [0; 16], n_jobs: 4, _pad: 0 };
             for j in 0..4 {
                 gu.gate[j] = d_w.ptr;
@@ -1914,7 +1914,7 @@ fn test_strict_exact_q8_1_cpu_vs_gpu_parity() {
             }
             err_ind_gu = Some(e_igu / max_ref);
         }
-        if matches!(ty, GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::IQ4_NL) {
+        if matches!(ty, GgmlType::Q2K | GgmlType::Q3K | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::IQ4_NL | GgmlType::IQ4_XS | GgmlType::IQ3_XXS | GgmlType::IQ3_S) {
             let mut dn = MoeDownArgs16 { down: [0; 16], weight: [0.0; 16], tok_bi: [0; 16], n_jobs: 4, batch_b: 4 };
             for j in 0..4 {
                 dn.down[j] = d_w.ptr; dn.weight[j] = 0.5; dn.tok_bi[j] = j as i32;

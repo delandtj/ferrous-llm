@@ -4271,3 +4271,109 @@ extern "C" __global__ void gemv_iq1_m_q8_1(
         Y[idx] = add_to_y ? (Y[idx] + acc) : acc;
     }
 }
+
+// ============================================================================
+// Fused MoE expert kernels for IQ4_XS / IQ3_XXS / IQ3_S (batched + indirect).
+// iq_sub_dot() is the dot product of one 32-weight sub-block with one Q8_1 block;
+// the decoding matches the dense gemv_iq*_q8_1 kernels above.
+// ============================================================================
+__device__ __forceinline__ float iq_sub_dot(const block_iq4_xs* wb, int sb, const block_q8_1* xb) {
+    uint32_t sh = (uint32_t)__ldg(&wb->scales_h);
+    uint32_t sl = (uint32_t)__ldg(&wb->scales_l[sb >> 1]);
+    int ls = (int)((sl >> (4 * (sb & 1))) & 0xFu) | (int)(((sh >> (2 * sb)) & 3u) << 4);
+    const int* x4 = (const int*)xb->qs;
+    const uint8_t* qs = wb->qs + sb * 16;
+    int sumi = 0;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t w4 = load_u32_2b(&qs[j * 4]);
+        sumi = __dp4a(pack_iq4nl_4(w4), __ldg(&x4[j]), sumi);
+        sumi = __dp4a(pack_iq4nl_4(w4 >> 4), __ldg(&x4[j + 4]), sumi);
+    }
+    return __half2float(__ldg(&wb->d)) * (float)(ls - 32) * __ldg(&xb->ds.x) * (float)sumi;
+}
+
+__device__ __forceinline__ float iq_sub_dot(const block_iq3_xxs* wb, int sb, const block_q8_1* xb) {
+    uint32_t aux = load_u32_2b(&wb->qs[64 + sb * 4]);
+    const uint8_t* qs = wb->qs + sb * 8;
+    const int* x4 = (const int*)xb->qs;
+    int sumi = 0;
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        uint32_t sgn = (uint32_t)KSIGNS_IQ2XS[(aux >> (7 * l)) & 127u];
+        sumi = __dp4a(apply_signs_4(IQ3XXS_GRID[__ldg(&qs[2 * l])], sgn & 0xFu), __ldg(&x4[2 * l]), sumi);
+        sumi = __dp4a(apply_signs_4(IQ3XXS_GRID[__ldg(&qs[2 * l + 1])], sgn >> 4), __ldg(&x4[2 * l + 1]), sumi);
+    }
+    float db = __half2float(__ldg(&wb->d)) * (0.5f + (float)(aux >> 28)) * 0.5f;
+    return db * __ldg(&xb->ds.x) * (float)sumi;
+}
+
+__device__ __forceinline__ float iq_sub_dot(const block_iq3_s* wb, int sb, const block_q8_1* xb) {
+    uint32_t sc = ((uint32_t)__ldg(&wb->scales[sb >> 1]) >> (4 * (sb & 1))) & 0xFu;
+    uint32_t qhb = (uint32_t)__ldg(&wb->qh[sb]);
+    const uint8_t* qs = wb->qs + sb * 8;
+    const uint8_t* signs = wb->signs + sb * 4;
+    const int* x4 = (const int*)xb->qs;
+    int sumi = 0;
+    #pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        uint32_t i1 = (uint32_t)__ldg(&qs[2 * l]) | ((qhb << (8 - 2 * l)) & 256u);
+        uint32_t i2 = (uint32_t)__ldg(&qs[2 * l + 1]) | ((qhb << (7 - 2 * l)) & 256u);
+        uint32_t sgn = (uint32_t)__ldg(&signs[l]);
+        sumi = __dp4a(apply_signs_4(IQ3S_GRID[i1], sgn & 0xFu), __ldg(&x4[2 * l]), sumi);
+        sumi = __dp4a(apply_signs_4(IQ3S_GRID[i2], sgn >> 4), __ldg(&x4[2 * l + 1]), sumi);
+    }
+    return __half2float(__ldg(&wb->d)) * (float)(1u + 2u * sc) * __ldg(&xb->ds.x) * (float)sumi;
+}
+
+// One lane's share of dot(W[row], x): lane & 7 picks the sub-block, lane >> 3 the first super-block.
+template <typename Blk>
+__device__ __forceinline__ float iq_lane_dot(uint64_t w_ptr, int row, int nb_k, const block_q8_1* x_vec, int lane) {
+    const Blk* w_row = reinterpret_cast<const Blk*>(w_ptr) + (size_t)row * nb_k;
+    int sb = lane & 7;
+    float acc = 0.0f;
+    for (int i = lane >> 3; i < nb_k; i += 4) acc += iq_sub_dot(&w_row[i], sb, &x_vec[i * 8 + sb]);
+    return acc;
+}
+
+template <typename Blk, typename Args>
+__device__ __forceinline__ void iq_moe_gate_up(const Args& args, const block_q8_1* X, float* GateOut, float* UpOut, int N, int K) {
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + (threadIdx.x >> 5);
+    int job = blockIdx.y;
+    if (row >= N || job >= args.n_jobs) return;
+    int is_up = blockIdx.z;
+    const block_q8_1* x_vec = X + (size_t)args.tok_bi[job] * (K >> 5);
+    float acc = warp_reduce_sum(iq_lane_dot<Blk>(is_up ? args.up[job] : args.gate[job], row, K >> 8, x_vec, lane));
+    if (lane == 0) (is_up ? UpOut : GateOut)[(size_t)job * N + row] = acc;
+}
+
+template <typename Blk, typename Args>
+__device__ __forceinline__ void iq_moe_down_add(const Args& args, const block_q8_1* MidQ8, float* X_res, int N, int K) {
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x << 2) + (threadIdx.x >> 5);
+    int b = blockIdx.y;
+    if (row >= N || b >= args.batch_b) return;
+    float total = 0.0f;
+    for (int job = 0; job < args.n_jobs; ++job) {
+        if (args.tok_bi[job] != b) continue;
+        const block_q8_1* x_vec = MidQ8 + (size_t)job * (K >> 5);
+        total = fmaf(args.weight[job], iq_lane_dot<Blk>(args.down[job], row, K >> 8, x_vec, lane), total);
+    }
+    total = warp_reduce_sum(total);
+    if (lane == 0) X_res[(size_t)b * N + row] += total;
+}
+
+#define DEFINE_IQ_MOE_KERNELS(NAME, BLK) \
+extern "C" __global__ void moe_batch_gate_up_##NAME##_q8_1(MoeGateUpArgs16 args, const block_q8_1* __restrict__ X, \
+    float* __restrict__ GateOut, float* __restrict__ UpOut, int N, int K) { iq_moe_gate_up<BLK>(args, X, GateOut, UpOut, N, K); } \
+extern "C" __global__ void moe_batch_down_add_##NAME##_q8_1(MoeDownArgs16 args, const block_q8_1* __restrict__ MidQ8, \
+    float* __restrict__ X_res, int N, int K) { iq_moe_down_add<BLK>(args, MidQ8, X_res, N, K); } \
+extern "C" __global__ void moe_indirect_gate_up_##NAME##_q8_1(const MoeIndirectCtrl* __restrict__ ctrl, const block_q8_1* __restrict__ X, \
+    float* __restrict__ GateOut, float* __restrict__ UpOut, int N, int K) { iq_moe_gate_up<BLK>(*ctrl, X, GateOut, UpOut, N, K); } \
+extern "C" __global__ void moe_indirect_down_add_##NAME##_q8_1(const MoeIndirectCtrl* __restrict__ ctrl, const block_q8_1* __restrict__ MidQ8, \
+    float* __restrict__ X_res, int N, int K) { iq_moe_down_add<BLK>(*ctrl, MidQ8, X_res, N, K); }
+
+DEFINE_IQ_MOE_KERNELS(iq4_xs, block_iq4_xs)
+DEFINE_IQ_MOE_KERNELS(iq3_xxs, block_iq3_xxs)
+DEFINE_IQ_MOE_KERNELS(iq3_s, block_iq3_s)

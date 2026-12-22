@@ -1925,9 +1925,12 @@ impl Qwen4Model {
                         dn_args.weight[j] = w;
                         dn_args.tok_bi[j] = bi as i32;
                     }
-                    self.kernels.moe_batch_gate_up(&self.cuda, g_ty, gu_args, self.scratch.cur_q8.ptr, self.scratch.moe_gate_b.ptr, self.scratch.moe_up_b.ptr, effn as i32, dim as i32, stream)?;
+                    let ok1 = self.kernels.moe_batch_gate_up(&self.cuda, g_ty, gu_args, self.scratch.cur_q8.ptr, self.scratch.moe_gate_b.ptr, self.scratch.moe_up_b.ptr, effn as i32, dim as i32, stream)?;
                     self.kernels.swiglu_and_q8_1(&self.cuda, self.scratch.moe_gate_b.ptr, self.scratch.moe_up_b.ptr, self.scratch.moe_mid_q8.ptr, effn as i32, cnt as i32, stream)?;
-                    self.kernels.moe_batch_down_add(&self.cuda, d_ty, dn_args, self.scratch.moe_mid_q8.ptr, self.scratch.blk_out.ptr, dim as i32, effn as i32, stream)?;
+                    let ok2 = self.kernels.moe_batch_down_add(&self.cuda, d_ty, dn_args, self.scratch.moe_mid_q8.ptr, self.scratch.blk_out.ptr, dim as i32, effn as i32, stream)?;
+                    if !ok1 || !ok2 {
+                        return Err(format!("Unsupported Qwen4 batched GPU MoE types {:?}/{:?}", g_ty, d_ty));
+                    }
                     off = end;
                 }
             }
